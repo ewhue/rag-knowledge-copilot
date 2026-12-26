@@ -23,8 +23,10 @@ langchain-core==0.3.6
 langchain-openai==0.2.1
 langchain-community==0.3.1
 
-# ---------- 向量库 ----------
+# ---------- 向量库与混合检索 ----------
 faiss-cpu==1.8.0.post1
+rank-bm25==0.2.2
+jieba==0.42.1
 
 # ---------- 文档解析 ----------
 pypdf==4.3.1

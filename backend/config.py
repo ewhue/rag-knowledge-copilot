@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     chunk_size: int = 500
     chunk_overlap: int = 50
     retriever_top_k: int = 4
+    hybrid_rrf_k: int = 60              # BM25 + FAISS RRF 融合平滑常数 k
 
     # ---------- 对话与安全配置 ----------
     chat_history_window: int = 5        # 多轮对话滑动窗口（最近 N 轮）

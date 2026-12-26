@@ -1,9 +1,9 @@
 # 🤖 RAG Knowledge Copilot
 
-**基于 RAG（Retrieval-Augmented Generation）的企业知识库问答系统**
+**基于混合检索（BM25 + FAISS RRF）与多轮记忆的企业知识库问答系统**
 
-> Upload docs → Auto parse, chunk & vectorize → Ask questions → Get cited answers  
-> 上传文档 → 自动解析切分向量化 → 输入问题获取精准回答 → 回答附带引用来源
+> Upload docs → Auto parse, chunk & dual-index → Contextual rewrite & Hybrid RRF search → SSE streamed cited answers  
+> 上传文档 → 自动解析切分并构建稠密+稀疏双路索引 → 多轮上下文改写与混合检索 → SSE 流式输出带溯源回答
 
 ---
 
@@ -11,14 +11,13 @@
 
 | 功能 | 说明 |
 |------|------|
-| 📤 **文档上传** | 支持 PDF、TXT、Markdown 格式，上传后自动处理 |
-| 🔄 **自动处理** | 文档解析 → 文本切分 → Embedding 向量化 → FAISS 入库，全流程自动化 |
-| 🔍 **智能检索** | 基于 FAISS 向量相似度检索，快速找到最相关的文档片段 |
-| 💡 **精准回答** | 大模型结合检索结果生成回答，所有回答均可溯源 |
-| 📎 **引用来源** | 回答中附带引用的原文片段、来源文档名、页码、相关度分数 |
-| 💬 **多轮对话** | 支持多个独立会话，可切换、删除历史会话 |
-| 📋 **文档管理** | 查看已上传文档列表、处理状态、一键删除 |
-| 🐳 **一键部署** | Docker Compose 一键启动全部服务 |
+| 📤 **文档上传与防护** | 支持 PDF、TXT、Markdown（UTF-8/GBK 自动兼容），流式分块校验 **20MB 上限防 OOM** |
+| 🔄 **全自动处理流水线** | 解析 → 文本切分 → OpenAI Embedding 向量化入库 FAISS + 同步更新 BM25 语料索引 |
+| 🔍 **RRF 混合检索** | **FAISS 稠密检索 + BM25 稀疏检索 + RRF（`k=60`）融合**，故障码/型号等精确词排名显著提升；内置纯 Python 标准库 BM25 与二元分词零依赖兜底 |
+| 🧠 **真多轮对话记忆** | 从 MySQL 读取同一会话最近 N 轮（默认 5 轮）`ChatMessage` 滑动窗口历史，先执行 **Contextual Query Rewrite** 改写追问，再注入 `chat_history` 生成回答 |
+| ⚡ **SSE 流式问答** | 提供 `POST /api/v1/chat/stream` 端点，先下发 `sources` 溯源片段，再流式输出 `token` 与 `done` 事件 |
+| 🗑️ **严谨的向量隔离** | 删除文档时同步执行 MySQL 级联清理、BM25 语料重建、FAISS 删除与持久化墓碑过滤，自适应扩容 `fetch_k` 避免陈旧向量挤占有效结果 |
+| 🐳 **生产/开发分离部署** | 干净的生产态 `docker-compose.yml` 与热重载开发态 `docker-compose.dev.yml` 分离 |
 
 ---
 
@@ -27,14 +26,14 @@
 | 层级 | 技术 | 用途 |
 |------|------|------|
 | 前端 | **Streamlit** | 聊天界面、文档管理界面 |
-| 后端 | **FastAPI** | REST API 服务 |
-| AI 框架 | **LangChain** | 文档加载、文本切分、RAG Chain |
-| 大模型 | **OpenAI GPT** | 聊天回答生成（可替换其他模型） |
-| 向量化 | **OpenAI Embeddings** | 文本转向量（可替换本地模型） |
-| 向量库 | **FAISS** | 向量存储与相似度检索 |
-| 数据库 | **MySQL 8.0** | 文档元数据、聊天记录持久化 |
-| 部署 | **Docker + Compose** | 容器化一键部署 |
-| Python | **3.11** | 运行环境 |
+| 后端 | **FastAPI** | REST API & SSE 流式接口（同步阻塞 IO 与线程池规范隔离） |
+| AI 框架 | **LangChain** | 文档加载、文本切分、LCEL 多轮 RAG Chain |
+| 大模型 | **OpenAI GPT** | 上下文问题改写与流式问答生成（兼容 OpenAI 接口格式模型） |
+| 混合检索 | **FAISS + BM25 + RRF** | 稠密语义检索 + 稀疏关键词检索（`rank_bm25`/`jieba` + 纯标准库兜底） |
+| 数据库 | **MySQL 8.0** | 文档元数据、文本块、多轮会话与消息持久化 |
+| 测试 | **pytest** | 完全离线的单元与 API 测试（SQLite 内存库 + 轻量桩对象） |
+| 部署 | **Docker + Compose** | 生产态与开发态容器化部署 |
+| Python | **3.11 / 3.12** | 运行环境 |
 
 ---
 
@@ -46,23 +45,23 @@ rag-knowledge-copilot/
 ├── backend/                        # FastAPI 后端
 │   ├── __init__.py
 │   ├── main.py                     # 🚀 入口: 注册路由、CORS、生命周期
-│   ├── config.py                   # ⚙️ 配置管理: pydantic-settings 读取 .env
+│   ├── config.py                   # ⚙️ 配置管理: pydantic-settings（含窗口大小/上传上限/RRF k）
 │   ├── database.py                 # 🗄️ 数据库: SQLAlchemy 连接池、重试、依赖注入
 │   ├── models.py                   # 📊 ORM: documents / chunks / sessions / messages
 │   ├── schemas.py                  # 📐 Pydantic: 请求校验 & 响应序列化
 │   │
 │   ├── routers/                    # 🌐 API 路由
-│   │   ├── documents.py            #   上传 / 列表 / 详情 / 删除 / 统计
-│   │   └── chat.py                 #   RAG问答 / 会话列表 / 消息历史 / 删除会话
+│   │   ├── documents.py            #   上传（20MB 防 OOM 校验）/ 列表 / 详情 / 删除 / 统计
+│   │   └── chat.py                 #   RAG问答 / SSE流式问答(/stream) / 会话管理
 │   │
 │   ├── services/                   # 🧠 业务逻辑层
-│   │   ├── document_service.py     #   文档 CRUD + 处理流水线(解析→切分→向量化)
-│   │   ├── vector_service.py       #   FAISS 向量库管理(单例、线程安全)
-│   │   └── chat_service.py         #   RAG 问答(检索→Prompt→LLM→保存)
+│   │   ├── document_service.py     #   文档 CRUD + 解析切分流水线 + 删除联动清理
+│   │   ├── vector_service.py       #   FAISS + BM25 + RRF(k=60) 混合检索 + 墓碑过滤（线程安全单例）
+│   │   └── chat_service.py         #   滑动窗口记忆 + Contextual Query Rewrite + 流式生成
 │   │
 │   └── utils/                      # 🔧 工具
-│       ├── file_parser.py          #   PDF/TXT/MD 文件解析器
-│       └── logger.py               #   loguru 日志(控制台彩色+文件轮转)
+│       ├── file_parser.py          #   PDF/TXT/MD 文件解析器（UTF-8/GBK 自动回退）
+│       └── logger.py               #   loguru 日志（控制台彩色 + 文件轮转）
 │
 ├── frontend/                       # Streamlit 前端
 │   ├── app.py                      # 🏠 首页: 状态面板、统计、导航
@@ -71,19 +70,22 @@ rag-knowledge-copilot/
 │       ├── 1_💬_Chat.py            # 💬 聊天: 会话管理、引用来源展示
 │       └── 2_📄_Documents.py       # 📄 文档: 上传、列表、删除
 │
+├── tests/                          # 🧪 离线单元测试套件
+│   ├── conftest.py
+│   ├── test_hybrid_rrf.py          #   RRF 分数融合、故障码检索提升、删除过滤、BM25 兜底
+│   ├── test_chat_memory.py         #   滑动窗口记忆、问题改写、SSE 事件顺序、上传大小限制
+│   └── test_file_parser.py         #   TXT/MD/GBK/PDF 解析、分块边界、文档流水线
+│
 ├── scripts/
 │   └── init_db.sql                 # 建库建表 SQL (4 张表)
-│
-├── data/                           # 运行时数据 (Docker volume 挂载)
-│   ├── uploads/                    #   上传的原始文档
-│   └── vector_store/               #   FAISS 索引文件
 │
 ├── .env.example                    # 环境变量模板
 ├── .gitignore
 ├── .dockerignore
 ├── requirements.txt                # Python 依赖
 ├── Dockerfile
-├── docker-compose.yml
+├── docker-compose.yml              # 生产环境 Compose（无 --reload 与源码挂载）
+├── docker-compose.dev.yml          # 开发环境覆盖配置（--reload + 源码挂载）
 └── README.md                       # 📖 项目说明
 ```
 
@@ -112,143 +114,66 @@ copy .env.example .env  # Windows
 | `CHUNK_SIZE` | 文本切分大小（字符数） | `500` | |
 | `CHUNK_OVERLAP` | 切分重叠字符数 | `50` | |
 | `RETRIEVER_TOP_K` | 检索返回的文档块数量 | `4` | |
+| `HYBRID_RRF_K` | BM25 + FAISS RRF 融合平滑常数 | `60` | |
+| `CHAT_HISTORY_WINDOW` | 多轮对话滑动窗口保留轮数 | `5` | |
+| `MAX_UPLOAD_SIZE_MB` | 单文件上传大小上限（MB） | `20` | |
 | `LOG_LEVEL` | 日志级别 | `INFO` | |
 
 ---
 
 ## 🚀 快速启动
 
-### 方式一：Docker 部署（推荐 ⭐）
-
-> 前提条件：已安装 [Docker](https://www.docker.com/) 和 Docker Compose
+### 方式一：Docker 部署（生产 & 开发分离）
 
 ```bash
-# 1. 克隆项目
+# 1. 克隆项目并配置环境变量
 git clone https://github.com/ewhue/rag-knowledge-copilot.git
 cd rag-knowledge-copilot
+cp .env.example .env   # Windows 可用 copy .env.example .env，填入 OPENAI_API_KEY
 
-# 2. 配置环境变量
-copy .env.example .env
-# 📝 编辑 .env，填入你的 OPENAI_API_KEY
+# 2. 生产模式启动（后台运行，无源码挂载与 --reload）
+docker compose up -d --build
 
-# 3. 一键启动（首次会构建镜像，约 3-5 分钟）
-docker-compose up --build
-
-# 4. 看到以下日志说明启动成功：
-#    kb-copilot-backend  | ✅ 后端启动完成
-#    kb-copilot-frontend | You can now view your Streamlit app
-
-# 5. 打开浏览器
-#    🖥️ 前端界面:  http://localhost:8501
-#    📖 API 文档:  http://localhost:8000/docs
+# 3. 开发模式启动（启用热重载 --reload 与本地源码挂载）
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```
 
-**常用 Docker 命令：**
+- 前端界面：http://localhost:8501
+- API 文档：http://localhost:8000/docs
+
+### 方式二：本地开发
 
 ```bash
-# 后台运行
-docker-compose up -d --build
+# 1. 创建并激活虚拟环境
+python -m venv venv
+# Windows: venv\Scripts\activate
+# Mac/Linux: source venv/bin/activate
 
-# 查看日志
-docker-compose logs -f backend
-docker-compose logs -f frontend
+# 2. 安装依赖
+pip install -r requirements.txt
 
-# 停止服务
-docker-compose down
+# 3. 配置 .env（本地开发设置 MYSQL_HOST=localhost）并初始化 MySQL
+mysql -u root -p < scripts/init_db.sql
 
-# 停止并清除所有数据（包括数据库）
-docker-compose down -v
-
-# 仅重启后端
-docker-compose restart backend
+# 4. 启动后端与前端
+python -m backend.main
+# 新终端启动前端:
+cd frontend && streamlit run app.py
 ```
 
 ---
 
-### 方式二：本地开发
+## 🧪 本地单元测试（完全离线）
 
-> 前提条件：Python 3.11、MySQL 8.0 已安装并运行
-
-#### 第 1 步：创建虚拟环境
+项目测试套件使用 SQLite 内存数据库与轻量桩对象隔离 MySQL、FAISS C 扩展及 OpenAI 网络调用，无需 API Key 或 Docker 即可在本地直接运行：
 
 ```bash
-cd rag-knowledge-copilot
+# 语法编译检查
+python -m py_compile backend/config.py backend/schemas.py backend/routers/chat.py backend/routers/documents.py backend/services/chat_service.py backend/services/vector_service.py backend/services/document_service.py
 
-# Windows
-python -m venv venv
-venv\Scripts\activate
-
-# Mac / Linux
-python3 -m venv venv
-source venv/bin/activate
+# 运行完整单元测试
+python -m pytest -v
 ```
-
-#### 第 2 步：安装依赖
-
-```bash
-pip install -r requirements.txt
-```
-
-#### 第 3 步：配置环境变量
-
-```bash
-copy .env.example .env   # Windows
-# cp .env.example .env   # Mac/Linux
-```
-
-编辑 `.env` 文件，**必须修改**以下两项：
-
-```ini
-OPENAI_API_KEY=sk-你的真实密钥
-MYSQL_HOST=localhost       # ← 本地开发改为 localhost
-```
-
-#### 第 4 步：初始化数据库
-
-```bash
-mysql -u root -p < scripts/init_db.sql
-```
-
-或者手动登录 MySQL 执行：
-
-```sql
-source scripts/init_db.sql;
-```
-
-#### 第 5 步：启动后端（终端 1）
-
-```bash
-python -m backend.main
-```
-
-看到如下输出说明成功：
-
-```
-✅ 数据库初始化完成
-✅ 后端启动完成，监听 0.0.0.0:8000
-📖 API 文档: http://localhost:8000/docs
-```
-
-#### 第 6 步：启动前端（终端 2）
-
-```bash
-cd frontend
-streamlit run app.py
-```
-
-看到如下输出说明成功：
-
-```
-You can now view your Streamlit app in your browser.
-Local URL: http://localhost:8501
-```
-
-#### 第 7 步：开始使用
-
-1. 打开 http://localhost:8501
-2. 进入 **📄 文档管理**，上传一个文档
-3. 进入 **💬 智能问答**，输入与文档相关的问题
-4. 查看 AI 回答和引用来源
 
 ---
 
@@ -259,148 +184,35 @@ Local URL: http://localhost:8501
 | 接口 | 方法 | 说明 |
 |------|------|------|
 | `/api/v1/health` | GET | 健康检查（数据库 + 向量库状态） |
-| `/api/v1/documents/upload` | POST | 上传文档（自动解析→切分→向量化） |
+| `/api/v1/documents/upload` | POST | 上传文档（含 20MB 大小上限防 OOM 校验，自动解析→切分→双路索引） |
 | `/api/v1/documents` | GET | 文档列表（分页） |
 | `/api/v1/documents/{id}` | GET | 文档详情 |
-| `/api/v1/documents/{id}` | DELETE | 删除文档 |
+| `/api/v1/documents/{id}` | DELETE | 删除文档（联动清理向量与 BM25 语料） |
 | `/api/v1/documents/stats/overview` | GET | 知识库统计 |
-| `/api/v1/chat` | POST | RAG 问答（检索 + 生成 + 引用） |
+| `/api/v1/chat` | POST | 多轮 RAG 问答（滑动窗口历史 + 问题改写 + RRF 混合检索） |
+| `/api/v1/chat/stream` | POST | SSE 流式 RAG 问答（先输出 `sources` 溯源事件，再流式输出 `token` 与 `done`） |
 | `/api/v1/chat/sessions` | GET | 会话列表 |
 | `/api/v1/chat/sessions/{id}/messages` | GET | 会话消息历史 |
 | `/api/v1/chat/sessions/{id}` | DELETE | 删除会话 |
 
----
+### SSE 流式响应示例
 
-## 🗄️ 数据库设计
+```text
+event: sources
+data: {"session_id": 1, "sources": [{"document_name": "员工手册.pdf", "chunk_content": "...", "page": 4, "relevance_score": 0.95}], "rewritten_query": "年假需要提前几天申请？"}
 
-共 4 张表：
+event: token
+data: {"content": "需要提前 "}
 
+event: token
+data: {"content": "3 个工作日提交审批。"}
+
+event: done
+data: {"session_id": 1, "message_id": 12, "answer": "需要提前 3 个工作日提交审批。", "sources": [...], "response_time": 0.85, "rewritten_query": "年假需要提前几天申请？"}
 ```
-documents ──────── document_chunks      (一个文档 → 多个文本块)
-chat_sessions ──── chat_messages        (一个会话 → 多条消息)
-```
-
-| 表名 | 说明 | 核心字段 |
-|------|------|---------|
-| `documents` | 文档元数据 | filename, file_type, file_size, status, chunk_count |
-| `document_chunks` | 文档文本块 | document_id, chunk_index, content, page_number, vector_id |
-| `chat_sessions` | 聊天会话 | title, is_active, message_count |
-| `chat_messages` | 聊天消息 | session_id, question, answer, source_chunks, response_time |
-
----
-
-## ❓ 常见问题 & 排查
-
-### 1. 后端启动报错 `数据库连接失败`
-
-```
-sqlalchemy.exc.OperationalError: Can't connect to MySQL server
-```
-
-**排查步骤：**
-- 确认 MySQL 已启动：`mysql -u root -p -e "SELECT 1;"`
-- 检查 `.env` 中 `MYSQL_HOST` 是否正确:
-  - 本地开发：`MYSQL_HOST=localhost`
-  - Docker 中：`MYSQL_HOST=mysql`
-- 检查 MySQL 端口和密码是否匹配
-- Docker 环境下：等待 MySQL 健康检查通过后再启动后端（compose 已自动处理）
-
----
-
-### 2. 上传文档后报错 `OpenAI API error`
-
-```
-openai.AuthenticationError: Incorrect API key provided
-```
-
-**排查步骤：**
-- 检查 `.env` 中 `OPENAI_API_KEY` 是否正确填写
-- 确认 API Key 有效且有余额
-- 如果使用代理，检查 `OPENAI_BASE_URL` 是否设置正确
-- 在中国大陆需要代理或使用第三方转发地址
-
----
-
-### 3. `ModuleNotFoundError: No module named 'xxx'`
-
-**排查步骤：**
-- 确认已激活虚拟环境：`venv\Scripts\activate`
-- 重新安装依赖：`pip install -r requirements.txt`
-- 检查 Python 版本：`python --version`（需要 3.11）
-
----
-
-### 4. Streamlit 页面显示 `后端服务未连接`
-
-**排查步骤：**
-- 确认后端已在 8000 端口运行
-- 本地开发确认 `.env` 中没有设置 `BACKEND_URL`（默认 `http://localhost:8000`）
-- Docker 中前端通过 `http://backend:8000` 访问后端（compose 已自动配置）
-
----
-
-### 5. Docker 构建报错 `pip install failed`
-
-**排查步骤：**
-- 检查网络连接，pip 使用了清华镜像源加速
-- 如果仍然慢，可以在 `Dockerfile` 中更换镜像源：
-  ```
-  -i https://mirrors.aliyun.com/pypi/simple
-  ```
-- 重试：`docker-compose build --no-cache`
-
----
-
-### 6. 端口被占用 `Address already in use`
-
-```bash
-# 查看占用端口的进程
-netstat -ano | findstr :8000    # Windows
-lsof -i :8000                  # Mac/Linux
-
-# 修改端口：编辑 .env
-BACKEND_PORT=8001              # 后端改为 8001
-```
-
----
-
-### 7. PDF 解析出乱码
-
-**排查步骤：**
-- 确认 PDF 不是扫描件（扫描件需要 OCR，当前不支持）
-- 尝试用其他 PDF 阅读器打开确认文字可选中复制
-- 如果是中文编码问题，检查 PDF 是否使用标准字体
-
----
-
-### 8. 回答质量不好 / 未引用正确文档
-
-**优化建议：**
-- 调整 `.env` 中的 `CHUNK_SIZE`（建议 300~800）
-- 增大 `RETRIEVER_TOP_K`（从 4 提高到 6-8）
-- 使用更强的模型：将 `LLM_MODEL_NAME` 改为 `gpt-4` 或 `gpt-4o`
-- 确保上传的文档内容与问题相关
-
----
-
-## 🔮 后续扩展方向
-
-- [ ] 接入 LangGraph 实现 Agent 工作流
-- [ ] 支持更多文档格式（Word、Excel、HTML）
-- [ ] 接入国产模型（通义千问、DeepSeek、GLM）
-- [ ] 添加用户认证（JWT）
-- [ ] 流式回答（SSE / WebSocket）
-- [ ] 文档 OCR 支持（扫描件识别）
-- [ ] 管理后台（用户管理、使用统计）
 
 ---
 
 ## 📄 License
 
 MIT License
-
----
-
-> 🎓 本项目涵盖前后端开发、AI 应用（RAG / LangChain）、数据库设计、Docker 部署等技术栈，结构清晰、代码规范、注释完善。
-
-⭐ **If you find this project helpful, please give it a star!**

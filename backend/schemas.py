@@ -87,6 +87,10 @@ class ChatRequest(BaseModel):
         default=4, ge=1, le=10,
         description="检索返回的文档块数量"
     )
+    history_window: Optional[int] = Field(
+        default=None, ge=0, le=20,
+        description="多轮对话滑动窗口轮数（默认使用系统配置）"
+    )
 
 
 class SourceChunk(BaseModel):
@@ -103,6 +107,7 @@ class ChatResponseData(BaseModel):
     sources: list[SourceChunk] = Field(default_factory=list, description="引用来源")
     session_id: int = Field(description="会话 ID")
     message_id: int = Field(description="消息 ID")
+    rewritten_query: Optional[str] = Field(default=None, description="上下文改写后的独立检索问题")
 
 
 class ChatResponse(BaseResponse):

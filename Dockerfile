@@ -11,7 +11,6 @@
 FROM python:3.11-slim AS base
 
 # ---- 元信息 ----
-LABEL maintainer="your-email@example.com"
 LABEL description="企业知识库 Copilot - 基于 RAG 的智能文档问答系统"
 
 # ---- 环境变量 ----

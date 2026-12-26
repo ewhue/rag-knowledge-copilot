@@ -33,6 +33,11 @@ logs/
 # ========== Docker ==========
 .docker/
 
+# ========== 测试缓存 ==========
+.pytest_cache/
+.coverage
+htmlcov/
+
 # ========== OS ==========
 .DS_Store
 Thumbs.db

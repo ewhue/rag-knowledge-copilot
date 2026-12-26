@@ -12,7 +12,10 @@ import os
 from typing import Optional
 from sqlalchemy.orm import Session
 
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+try:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+except ImportError:  # 兼容 LangChain 0.3 旧路径
+    from langchain.text_splitter import RecursiveCharacterTextSplitter
 
 from backend.models import Document, DocumentChunk
 from backend.config import get_settings
@@ -193,10 +196,7 @@ class DocumentService:
 
     def delete_document(self, document_id: int) -> bool:
         """
-        删除文档（MySQL 记录 + 本地文件）。
-
-        注意：FAISS 中的对应向量不会立即删除（V1 设计取舍），
-        但检索时会通过 valid_document_ids 过滤掉陈旧结果。
+        删除文档（MySQL 记录 + 本地文件 + 向量/BM25 索引同步清理）。
         """
         doc = self.db.query(Document).filter(Document.id == document_id).first()
         if not doc:
@@ -215,6 +215,19 @@ class DocumentService:
         # 删除数据库记录（级联删除 chunks）
         self.db.delete(doc)
         self.db.commit()
+
+        # 同步清理向量库与 BM25 语料（仅在索引已加载或落盘时触发）
+        try:
+            index_exists = os.path.exists(
+                os.path.join(self.settings.vector_store_dir, "index.faiss")
+            ) or os.path.exists(
+                os.path.join(self.settings.vector_store_dir, "bm25_corpus.json")
+            )
+            if VectorService._instance is not None or index_exists:
+                VectorService.get_instance().delete_document_vectors(document_id)
+        except Exception as e:
+            logger.warning("清理文档向量索引时发生异常（已忽略）: {}", str(e))
+
         logger.info("文档已删除: id={}, filename='{}'", document_id, filename)
         return True
 

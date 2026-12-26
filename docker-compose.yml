@@ -1,17 +1,16 @@
 # ============================================================
-# 企业知识库 Copilot — Docker Compose
+# 企业知识库 Copilot — Docker Compose（生产环境配置）
 #
 # 一键启动三个服务:
-#   1. MySQL 8.0    — 数据库（文档元数据 + 聊天记录）
-#   2. FastAPI 后端  — REST API + RAG 处理
-#   3. Streamlit 前端 — 用户交互界面
+#   1. MySQL 8.0      — 数据库（文档元数据 + 聊天记录）
+#   2. FastAPI 后端    — REST API + 混合 RAG 检索与 SSE 流式问答
+#   3. Streamlit 前端  — 用户交互界面
 #
-# 启动: docker-compose up --build
-# 停止: docker-compose down
-# 清除数据: docker-compose down -v
+# 生产启动: docker compose up -d --build
+# 开发模式: docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+# 停止服务: docker compose down
+# 清除数据: docker compose down -v
 # ============================================================
-
-version: "3.8"
 
 services:
   # ==================== MySQL 数据库 ====================
@@ -45,7 +44,7 @@ services:
     networks:
       - kb-network
 
-  # ==================== FastAPI 后端 ====================
+  # ==================== FastAPI 后端（生产模式） ====================
   backend:
     build:
       context: .
@@ -56,14 +55,11 @@ services:
       uvicorn backend.main:app
       --host 0.0.0.0
       --port 8000
-      --reload
       --log-level info
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
-      # 开发模式: 挂载代码目录实现热重载
-      - ./backend:/app/backend
-      # 数据目录持久化
+      # 仅持久化运行时数据与日志（不含源码挂载）
       - upload_data:/app/data/uploads
       - vector_data:/app/data/vector_store
       - ./logs:/app/logs
@@ -84,7 +80,7 @@ services:
     networks:
       - kb-network
 
-  # ==================== Streamlit 前端 ====================
+  # ==================== Streamlit 前端（生产模式） ====================
   frontend:
     build:
       context: .
@@ -107,9 +103,6 @@ services:
     environment:
       # 前端通过 Docker 内部网络访问后端
       - BACKEND_URL=http://backend:8000
-    volumes:
-      # 开发模式: 挂载前端代码实现热重载
-      - ./frontend:/app/frontend
     depends_on:
       backend:
         condition: service_healthy

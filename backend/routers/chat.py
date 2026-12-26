@@ -1,11 +1,13 @@
 """
 聊天路由
 
-提供 RAG 问答、会话管理、消息历史等接口。
-问答接口调用 ChatService 实现完整 RAG：检索 → 构建上下文 → LLM 生成 → 保存记录。
+提供 RAG 问答、SSE 流式问答、会话管理、消息历史等接口。
+使用同步路由（def）执行同步 SQLAlchemy / FAISS / LLM IO，避免阻塞 asyncio 事件循环。
 """
 
+import json
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
@@ -30,24 +32,24 @@ router = APIRouter(prefix="/api/v1/chat", tags=["智能问答"])
 
 
 # ----------------------------------------------------------
-# POST / — RAG 问答
+# POST / — RAG 问答（同步路由自动在线程池执行阻塞 IO）
 # ----------------------------------------------------------
 @router.post(
     "",
     response_model=ChatResponse,
     summary="RAG 问答",
-    description="接收用户问题，从知识库检索相关文档，生成回答并附带引用来源。"
+    description="接收用户问题，结合历史上下文检索相关文档，生成回答并附带引用来源。",
 )
-async def chat(
+def chat(
     request: ChatRequest,
     db: Session = Depends(get_db),
 ):
     """
     RAG 问答完整流程：
-    1. 获取/创建聊天会话
-    2. FAISS 向量检索最相关文档块
-    3. 构建含上下文的 Prompt
-    4. 调用 LLM 生成回答
+    1. 获取/创建聊天会话并加载最近滑动窗口历史
+    2. 结合历史进行问题改写（Contextual Query Rewrite）
+    3. 检索最相关文档块
+    4. 注入历史上下文与参考文档调用 LLM 生成回答
     5. 保存消息记录到 MySQL
     6. 返回回答 + 引用来源
     """
@@ -57,6 +59,7 @@ async def chat(
             question=request.question,
             session_id=request.session_id,
             top_k=request.top_k,
+            history_window=request.history_window,
         )
 
         return ChatResponse(
@@ -75,6 +78,7 @@ async def chat(
                 ],
                 session_id=result["session_id"],
                 message_id=result["message_id"],
+                rewritten_query=result.get("rewritten_query"),
             ),
         )
 
@@ -86,13 +90,61 @@ async def chat(
 
 
 # ----------------------------------------------------------
+# POST /stream — SSE 流式 RAG 问答
+# ----------------------------------------------------------
+@router.post(
+    "/stream",
+    summary="SSE 流式 RAG 问答",
+    description="以 Server-Sent Events 流式返回结果：先返回溯源片段（sources），再流式输出内容（token）与完成状态（done）。",
+)
+def chat_stream(
+    request: ChatRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    SSE 流式问答：
+    - event: sources -> {"session_id", "sources", "rewritten_query"}
+    - event: token   -> {"content"}
+    - event: done    -> {"session_id", "message_id", "answer", "sources", "response_time", "rewritten_query"}
+    """
+    try:
+        chat_service = ChatService(db)
+        prepared = chat_service.prepare_rag_context(
+            question=request.question,
+            session_id=request.session_id,
+            top_k=request.top_k,
+            history_window=request.history_window,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error("流式问答检索准备失败: {}", str(e))
+        raise HTTPException(status_code=500, detail=f"流式问答处理失败: {str(e)}")
+
+    def event_generator():
+        for item in chat_service.stream_from_prepared(prepared):
+            payload = json.dumps(item["data"], ensure_ascii=False)
+            yield f"event: {item['event']}\ndata: {payload}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ----------------------------------------------------------
 # GET /sessions — 获取会话列表
 # ----------------------------------------------------------
 @router.get(
     "/sessions",
     response_model=SessionListResponse,
     summary="获取会话列表",
-    description="获取所有激活状态的聊天会话，按最后活跃时间倒序。"
+    description="获取所有激活状态的聊天会话，按最后活跃时间倒序。",
 )
 def list_sessions(
     page: int = 1,
@@ -128,7 +180,7 @@ def list_sessions(
     "/sessions/{session_id}/messages",
     response_model=MessageListResponse,
     summary="获取会话消息",
-    description="获取指定会话的所有聊天消息，按时间正序排列。"
+    description="获取指定会话的所有聊天消息，按时间正序排列。",
 )
 def get_session_messages(
     session_id: int,
@@ -173,7 +225,7 @@ def get_session_messages(
     "/sessions/{session_id}",
     response_model=BaseResponse,
     summary="删除会话",
-    description="软删除指定会话（标记为不活跃，消息保留）。"
+    description="软删除指定会话（标记为不活跃，消息保留）。",
 )
 def delete_session(
     session_id: int,

@@ -12,7 +12,10 @@ import os
 from typing import Optional
 from sqlalchemy.orm import Session
 
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+try:
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+except ImportError:  # 兼容 LangChain 0.3 旧路径
+    from langchain.text_splitter import RecursiveCharacterTextSplitter
 
 from backend.models import Document, DocumentChunk
 from backend.config import get_settings

@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     chunk_overlap: int = 50
     retriever_top_k: int = 4
 
+    # ---------- 对话与安全配置 ----------
+    chat_history_window: int = 5        # 多轮对话滑动窗口（最近 N 轮）
+    max_upload_size_mb: int = 20        # 上传文件大小上限（MB），防 OOM
+
     # ---------- 文件存储路径 ----------
     upload_dir: str = "./data/uploads"
     vector_store_dir: str = "./data/vector_store"

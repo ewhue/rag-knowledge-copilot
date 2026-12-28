@@ -8,9 +8,10 @@ Streamlit 页面通过调用这些函数与后端通信，不直接使用 reques
 前端页面不需要再做 try/except。
 """
 
+import json
 import os
 import requests
-from typing import Optional
+from typing import Iterator, Optional
 
 
 # 后端 API 地址，优先从环境变量读取
@@ -166,6 +167,85 @@ def chat_with_kb(
         return _error_response("无法连接后端服务")
     except Exception as e:
         return _error_response(f"问答失败: {str(e)}")
+
+
+def _parse_sse_frame(event_name: str, data_lines: list[str]) -> Optional[dict]:
+    """解析单个 SSE 事件帧。"""
+    if not data_lines:
+        return None
+    raw_data = "\n".join(data_lines)
+    try:
+        parsed = json.loads(raw_data)
+    except json.JSONDecodeError:
+        parsed = {"raw": raw_data}
+    return {"event": event_name or "message", "data": parsed}
+
+
+def stream_chat_with_kb(
+    question: str,
+    session_id: Optional[int] = None,
+    top_k: int = 4,
+) -> Iterator[dict]:
+    """
+    通过 SSE 流式接口 (/api/v1/chat/stream) 向知识库提问。
+
+    逐事件 yield：
+        {"event": "sources" | "token" | "done" | "error", "data": dict}
+    """
+    payload = {"question": question, "top_k": top_k}
+    if session_id is not None:
+        payload["session_id"] = session_id
+
+    try:
+        with requests.post(
+            _api_url("/api/v1/chat/stream"),
+            json=payload,
+            stream=True,
+            timeout=TIMEOUT_CHAT,
+            headers={"Accept": "text/event-stream"},
+        ) as resp:
+            if resp.status_code != 200:
+                detail = f"HTTP {resp.status_code}"
+                try:
+                    err_body = resp.json()
+                    detail = err_body.get("detail") or err_body.get("message") or detail
+                except Exception:
+                    if resp.text:
+                        detail = resp.text[:200]
+                yield {"event": "error", "data": {"message": detail}}
+                return
+
+            current_event = "message"
+            data_lines: list[str] = []
+
+            for raw_line in resp.iter_lines(decode_unicode=True):
+                if raw_line is None:
+                    continue
+                line = raw_line.rstrip("\r")
+                if line == "":
+                    frame = _parse_sse_frame(current_event, data_lines)
+                    if frame is not None:
+                        yield frame
+                    current_event = "message"
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[len("event:"):].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[len("data:"):].lstrip())
+
+            trailing = _parse_sse_frame(current_event, data_lines)
+            if trailing is not None:
+                yield trailing
+
+    except requests.exceptions.Timeout:
+        yield {"event": "error", "data": {"message": "流式回答超时，请稍后重试"}}
+    except requests.exceptions.ConnectionError:
+        yield {"event": "error", "data": {"message": "无法连接后端服务"}}
+    except Exception as e:
+        yield {"event": "error", "data": {"message": f"流式问答失败: {str(e)}"}}
 
 
 def get_sessions(page: int = 1, page_size: int = 50) -> dict:

@@ -65,6 +65,7 @@ class DocumentService:
             doc.id, doc.filename,
         )
 
+        vectors_written = False
         try:
             # ---- 第 1 步: 解析文件 ----
             logger.info("[1/4] 解析文件...")
@@ -106,6 +107,7 @@ class DocumentService:
 
             vector_service = VectorService.get_instance()
             vector_ids = vector_service.add_texts(texts, metadatas)
+            vectors_written = True
             logger.info("[3/4] 向量化完成: {} 个向量已入库", len(vector_ids))
 
             # ---- 第 4 步: 保存文本块到 MySQL ----
@@ -133,14 +135,26 @@ class DocumentService:
             return doc
 
         except Exception as e:
-            # 处理失败：标记状态，记录错误信息
+            # 回滚失败事务，避免 PendingRollbackError，并补偿清理已落盘向量
             logger.error(
                 "文档处理失败: id={}, error='{}'",
                 document_id, str(e),
             )
-            doc.status = "failed"
-            doc.error_message = str(e)[:500]
-            self.db.commit()
+            self.db.rollback()
+            if vectors_written:
+                try:
+                    VectorService.get_instance().delete_document_vectors(document_id)
+                    logger.info("已执行向量索引补偿回滚: document_id={}", document_id)
+                except Exception as comp_err:
+                    logger.error(
+                        "向量补偿回滚失败: document_id={}, error='{}'",
+                        document_id, str(comp_err),
+                    )
+            failed_doc = self.get_document(document_id)
+            if failed_doc is not None:
+                failed_doc.status = "failed"
+                failed_doc.error_message = str(e)[:500]
+                self.db.commit()
             raise
 
     # ==============================================================

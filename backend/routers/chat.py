@@ -6,7 +6,8 @@
 """
 
 import json
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -97,8 +98,9 @@ def chat(
     summary="SSE 流式 RAG 问答",
     description="以 Server-Sent Events 流式返回结果：先返回溯源片段（sources），再流式输出内容（token）与完成状态（done）。",
 )
-def chat_stream(
+async def chat_stream(
     request: ChatRequest,
+    raw_request: Request,
     db: Session = Depends(get_db),
 ):
     """
@@ -109,7 +111,8 @@ def chat_stream(
     """
     try:
         chat_service = ChatService(db)
-        prepared = chat_service.prepare_rag_context(
+        prepared = await run_in_threadpool(
+            chat_service.prepare_rag_context,
             question=request.question,
             session_id=request.session_id,
             top_k=request.top_k,
@@ -121,10 +124,19 @@ def chat_stream(
         logger.error("流式问答检索准备失败: {}", str(e))
         raise HTTPException(status_code=500, detail=f"流式问答处理失败: {str(e)}")
 
-    def event_generator():
-        for item in chat_service.stream_from_prepared(prepared):
-            payload = json.dumps(item["data"], ensure_ascii=False)
-            yield f"event: {item['event']}\ndata: {payload}\n\n"
+    async def event_generator():
+        stream_iter = chat_service.stream_from_prepared(prepared)
+        try:
+            for item in stream_iter:
+                if await raw_request.is_disconnected():
+                    logger.info("SSE 客户端已断开连接，主动中止流式生成")
+                    break
+                payload = json.dumps(item["data"], ensure_ascii=False)
+                yield f"event: {item['event']}\ndata: {payload}\n\n"
+        finally:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     return StreamingResponse(
         event_generator(),

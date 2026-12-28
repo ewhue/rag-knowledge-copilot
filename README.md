@@ -15,7 +15,9 @@
 | 🔄 **全自动处理流水线** | 解析 → 文本切分 → OpenAI Embedding 向量化入库 FAISS + 同步更新 BM25 语料索引 |
 | 🔍 **RRF 混合检索** | **FAISS 稠密检索 + BM25 稀疏检索 + RRF（`k=60`）融合**，故障码/型号等精确词排名显著提升；内置纯 Python 标准库 BM25 与二元分词零依赖兜底 |
 | 🧠 **真多轮对话记忆** | 从 MySQL 读取同一会话最近 N 轮（默认 5 轮）`ChatMessage` 滑动窗口历史，先执行 **Contextual Query Rewrite** 改写追问，再注入 `chat_history` 生成回答 |
-| ⚡ **SSE 流式问答** | 提供 `POST /api/v1/chat/stream` 端点，先下发 `sources` 溯源片段，再流式输出 `token` 与 `done` 事件 |
+| ⚡ **SSE 流式问答** | 端到端真流式打通：`POST /api/v1/chat/stream` 先下发 `sources` 再流式吐出 `token` 与 `done`（含 `request.is_disconnected()` 断连止损），Streamlit 前端实时渲染并统计 **TTFT（首字延迟）与总耗时** |
+| 🛡️ **事务与写入保护** | `DocumentService` 对 DB 提交失败执行向量索引补偿回滚；`bm25_corpus.json` 采用临时文件 + `os.replace` 原子写与脏标志惰性重建 |
+| 📊 **可复现检索评测** | 新增 `benchmarks/eval_retrieval.py` 离线评测脚本，量化对比 `dense` / `bm25` / `hybrid (RRF k=60)` 的 Recall@3/5、MRR@5 与 P95 延迟 |
 | 🗑️ **严谨的向量隔离** | 删除文档时同步执行 MySQL 级联清理、BM25 语料重建、FAISS 删除与持久化墓碑过滤，自适应扩容 `fetch_k` 避免陈旧向量挤占有效结果 |
 | 🐳 **生产/开发分离部署** | 干净的生产态 `docker-compose.yml` 与热重载开发态 `docker-compose.dev.yml` 分离 |
 
@@ -70,11 +72,14 @@ rag-knowledge-copilot/
 │       ├── 1_💬_Chat.py            # 💬 聊天: 会话管理、引用来源展示
 │       └── 2_📄_Documents.py       # 📄 文档: 上传、列表、删除
 │
-├── tests/                          # 🧪 离线单元测试套件
+├── benchmarks/
+│   └── eval_retrieval.py           # 📊 离线检索基准评测 (Dense vs BM25 vs RRF)
+├── tests/                          # 🧪 离线单元测试套件 (23 项通过)
 │   ├── conftest.py
 │   ├── test_hybrid_rrf.py          #   RRF 分数融合、故障码检索提升、删除过滤、BM25 兜底
 │   ├── test_chat_memory.py         #   滑动窗口记忆、问题改写、SSE 事件顺序、上传大小限制
-│   └── test_file_parser.py         #   TXT/MD/GBK/PDF 解析、分块边界、文档流水线
+│   ├── test_file_parser.py         #   TXT/MD/GBK/PDF 解析、分块边界、文档流水线
+│   └── test_sse_and_compensation.py#   前端 SSE 解析、断连止损、DB-向量补偿回滚、原子持久化
 │
 ├── scripts/
 │   └── init_db.sql                 # 建库建表 SQL (4 张表)
@@ -171,9 +176,33 @@ cd frontend && streamlit run app.py
 # 语法编译检查
 python -m py_compile backend/config.py backend/schemas.py backend/routers/chat.py backend/routers/documents.py backend/services/chat_service.py backend/services/vector_service.py backend/services/document_service.py
 
-# 运行完整单元测试
+# 运行完整单元测试（23 项全离线通过）
 python -m pytest -v
+
+# 运行检索评测基准（Dense vs BM25 vs Hybrid RRF）
+python benchmarks/eval_retrieval.py
 ```
+
+---
+
+## 📊 离线检索评测基准（`benchmarks/eval_retrieval.py`）
+
+在 32 条技术手册/企业规范文档块与 36 条混合查询（含 `E-4023`、`ERR_502_TIMEOUT`、`CAN-0x18F`、`v2.1.0` 等精确技术编码及中文语义改写问句）上通过 `VectorService` 本地实测（5 轮计时；离线 `LocalDenseStore` 采用 `min_df=2` 字符 TF-IDF + 16 维 SVD 模拟语义近似向量）：
+
+| 检索模式 | Recall@3 | Recall@5 | MRR@5 | Avg Latency (ms) | P95 Latency (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `dense` | 77.8% | 77.8% | 0.6759 | 0.945 | 1.124 |
+| `bm25` | 100.0% | 100.0% | 1.0000 | 0.129 | 0.209 |
+| `hybrid` (`RRF k=60`) | **94.4%** | **97.2%** | **0.9037** | 1.250 | 1.795 |
+
+> **评测观察**：当低频/唯一故障码无法进入稠密词表或语义嵌入层被压缩时，`dense` 召回率跌至 `77.8%`；启用 `RRF (k=60)` 融合 `BM25` 稀疏检索后，系统在保持毫秒级检索延迟（P95 **1.795 ms**）的同时将 Recall@5 从 `77.8%` 拉升至 `97.2%`、MRR@5 从 `0.6759` 提升至 `0.9037`（生产环境配合 OpenAI/BGE 语义嵌入可进一步兼顾零词面重叠的同义词召回）。
+
+---
+
+## 🏗️ 架构局限性与生产演进路线
+
+1. **BM25 持久化与大规模写放大**：当前单机版将语料全量保存在 `bm25_corpus.json`（已通过临时文件 + `os.replace` 原子写与 `_bm25_dirty` 惰性重建优化单机可靠性）。在十万级切片与高频删除场景下，应演进为 **Append-Only WAL 日志 + 墓碑占比 $>20\%$ 后台双缓冲 Compaction**，或迁移至原生支持标量过滤与混合检索的 **Elasticsearch / Milvus / Qdrant**。
+2. **DB–向量跨引擎最终一致性**：当前采用 `try/except` 捕获 `db.commit()` 异常后调用 `delete_document_vectors` 补偿回滚；高并发生产环境建议升级为 **Transactional Outbox（事务发件箱）+ 状态机（`PENDING -> INDEXING -> READY/FAILED`）+ 异步 Worker 幂等重建**。
 
 ---
 

@@ -289,10 +289,23 @@ class VectorService:
         self._records: dict[str, dict] = {}
         self._deleted_document_ids: set[int] = set()
         self._bm25_doc_ids: list[str] = []
-        self._bm25_index: Optional[Any] = None
+        self._bm25_index_obj: Optional[Any] = None
+        self._bm25_dirty: bool = False
 
         if load_existing:
             self._load_index()
+
+    @property
+    def _bm25_index(self) -> Optional[Any]:
+        """惰性读取 BM25 索引：若存在未同步的写入/删除脏标志则按需重建。"""
+        if self._bm25_dirty:
+            self._rebuild_bm25_index()
+        return self._bm25_index_obj
+
+    @_bm25_index.setter
+    def _bm25_index(self, value: Optional[Any]) -> None:
+        self._bm25_index_obj = value
+        self._bm25_dirty = False
 
     # ----------------------------------------------------------
     # 持久化路径辅助
@@ -362,6 +375,16 @@ class VectorService:
             }
         logger.info("已从 FAISS docstore 回填 {} 条 BM25 语料", len(self._records))
 
+    def _refresh_bm25_doc_ids(self) -> None:
+        """同步有效 BM25 文档 ID 列表并标记索引待惰性重建。"""
+        self._bm25_doc_ids = [
+            vid
+            for vid, rec in self._records.items()
+            if rec.get("document_id") is None
+            or rec.get("document_id") not in self._deleted_document_ids
+        ]
+        self._bm25_dirty = True
+
     def _rebuild_bm25_index(self) -> None:
         """根据当前有效语料重新构建 BM25 稀疏检索索引。"""
         active_ids: list[str] = []
@@ -379,14 +402,16 @@ class VectorService:
 
         self._bm25_doc_ids = active_ids
         if not tokenized_corpus:
-            self._bm25_index = None
+            self._bm25_index_obj = None
+            self._bm25_dirty = False
             return
 
         # 优先使用 rank_bm25；但在极小语料（<3条）或未安装时采用 PurePythonBM25Okapi 兜底
         if _ExternalBM25Okapi is not None and len(tokenized_corpus) >= 3:
-            self._bm25_index = _ExternalBM25Okapi(tokenized_corpus)
+            self._bm25_index_obj = _ExternalBM25Okapi(tokenized_corpus)
         else:
-            self._bm25_index = PurePythonBM25Okapi(tokenized_corpus)
+            self._bm25_index_obj = PurePythonBM25Okapi(tokenized_corpus)
+        self._bm25_dirty = False
 
     def _save_index(self) -> None:
         """持久化 FAISS 索引与 BM25 语料元数据到磁盘。"""
@@ -397,14 +422,26 @@ class VectorService:
         self._save_bm25_corpus()
 
     def _save_bm25_corpus(self) -> None:
-        """保存 BM25 语料与已删除文档 ID 墓碑。"""
+        """使用临时文件 + os.replace 原子写入 BM25 语料与墓碑，防止半写损坏。"""
         os.makedirs(self.store_dir, exist_ok=True)
         payload = {
             "records": self._records,
             "deleted_document_ids": sorted(self._deleted_document_ids),
         }
-        with open(self._bm25_corpus_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+        tmp_path = f"{self._bm25_corpus_path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self._bm25_corpus_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
     # ----------------------------------------------------------
     # 添加与删除文档向量
@@ -416,7 +453,7 @@ class VectorService:
         ids: Optional[list[str]] = None,
     ) -> list[str]:
         """
-        将文本块写入 BM25 语料并重建稀疏索引（可在离线/无 FAISS 桩测试场景独立调用）。
+        将文本块写入 BM25 语料并标记惰性重建（在下次检索时触发，避免批量写入重复分词）。
         """
         if not texts:
             return []
@@ -437,7 +474,7 @@ class VectorService:
                 "page_number": meta.get("page_number"),
             }
 
-        self._rebuild_bm25_index()
+        self._refresh_bm25_doc_ids()
         return assigned_ids
 
     def add_texts(
@@ -522,7 +559,7 @@ class VectorService:
                         document_id, str(e),
                     )
 
-            self._rebuild_bm25_index()
+            self._refresh_bm25_doc_ids()
             self._save_index()
 
             logger.info(
@@ -624,7 +661,8 @@ class VectorService:
         valid_document_ids: Optional[set[int]] = None,
     ) -> list[dict]:
         """BM25 稀疏关键词检索。"""
-        if self._bm25_index is None or not self._bm25_doc_ids or top_k <= 0:
+        bm25_index = self._bm25_index
+        if bm25_index is None or not self._bm25_doc_ids or top_k <= 0:
             return []
         if valid_document_ids is not None and len(valid_document_ids) == 0:
             return []
@@ -633,7 +671,7 @@ class VectorService:
         if not query_tokens:
             return []
 
-        scores = self._bm25_index.get_scores(query_tokens)
+        scores = bm25_index.get_scores(query_tokens)
         scored_candidates: list[tuple[float, dict]] = []
 
         for vid, score in zip(self._bm25_doc_ids, scores):
